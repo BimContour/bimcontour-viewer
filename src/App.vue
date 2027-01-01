@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 
 import BimContourViewer from './BimContourViewer.vue'
 import { loadVersionGeometry } from './core/storage.js'
@@ -8,7 +8,9 @@ const apiUrl = ref(new URLSearchParams(location.search).get('api') || 'http://12
 const models = ref([])
 const modelId = ref('')
 const versionId = ref(new URLSearchParams(location.search).get('version') || '')
-const items = ref([])
+const items = shallowRef([])
+let request
+onBeforeUnmount(() => request?.abort())
 const selection = ref([])
 const loading = ref(false)
 const error = ref('')
@@ -42,23 +44,31 @@ async function loadModels() {
 }
 
 async function loadGeometry() {
-  if (!versionId.value) return
+  request?.abort()
+  const controller = request = new AbortController()
+  items.value = []
+  if (!versionId.value) { loading.value = false; return }
   error.value = ''
   loading.value = true
   selection.value = []
   try {
     const result = await loadVersionGeometry({
       baseUrl: apiUrl.value,
+      signal: controller.signal,
+      onReset: () => { items.value = [] },
+      onChunk: chunk => { items.value = items.value.concat(chunk) },
       versionId: versionId.value,
       onProgress: ({ loaded, total }) => { status.value = `Загрузка геометрии: ${loaded} из ${total}` },
     })
+    if (controller.signal.aborted) return
     items.value = result.items
     status.value = result.items.length ? `Загружено: ${result.items.length} элементов` : 'В версии нет геометрии для просмотра'
   } catch (cause) {
+    if (controller.signal.aborted) return
     items.value = []
     error.value = `Не удалось загрузить геометрию: ${cause.message}`
   } finally {
-    loading.value = false
+    if (request === controller) loading.value = false
   }
 }
 
@@ -111,7 +121,7 @@ onMounted(loadModels)
     <p v-if="error" class="demo-error">{{ error }}</p>
     <main class="demo-stage">
       <BimContourViewer ref="viewerRef" :items="items" :selection="selection" @select="onSelect" />
-      <div v-if="loading" class="demo-overlay">Загрузка…</div>
+      <div v-if="loading && !items.length" class="demo-overlay">Загрузка…</div>
       <div v-else-if="!items.length" class="demo-overlay">
         {{ models.length ? 'В выбранной версии нет геометрии' : 'Подключитесь к BimContour Storage и выберите версию' }}
       </div>

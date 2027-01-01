@@ -39,7 +39,7 @@ export function itemBounds(item) {
     return { min, max }
   }
   const positions = item?.positions
-  if (!Array.isArray(positions) || positions.length < 9) return { min: [0, 0, 0], max: [0, 0, 0] }
+  if (!(Array.isArray(positions) || positions instanceof Float32Array) || positions.length < 9) return { min: [0, 0, 0], max: [0, 0, 0] }
   const min = [Infinity, Infinity, Infinity]
   const max = [-Infinity, -Infinity, -Infinity]
   for (let i = 0; i + 2 < positions.length; i += 3) {
@@ -88,7 +88,7 @@ export function selectionKey(item) {
   if (item?.elNum !== undefined && item?.elNum !== null) {
     return `${item.modelVersionId ?? ''}:${item.elNum}`
   }
-  return `guid:${item?.guid ?? ''}`
+  return (item?.modelVersionId ? item.modelVersionId + ':' : '') + `guid:${item?.guid ?? ''}`
 }
 
 /** Does the item match an entry of the selection prop ({modelVersionId?, elNum})? */
@@ -96,7 +96,8 @@ export function isItemSelected(item, selection) {
   if (!Array.isArray(selection) || !selection.length) return false
   return selection.some((entry) => {
     if (entry && typeof entry === 'object') {
-      if (entry.guid && entry.guid === item.guid) return true
+      if (entry.modelVersionId && item.modelVersionId && entry.modelVersionId !== item.modelVersionId) return false
+      if (entry.guid && item.guid) return entry.guid === item.guid
       if (entry.elNum === undefined || entry.elNum === null) return false
       if (entry.elNum !== item.elNum) return false
       if (entry.modelVersionId && item.modelVersionId) return entry.modelVersionId === item.modelVersionId
