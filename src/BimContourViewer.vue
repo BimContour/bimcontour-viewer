@@ -37,23 +37,8 @@ function onPick(item, additive) {
     scene.setSelection([entry])
     return
   }
-  const exists = current.some((selected) => {
-    if (selected && typeof selected === 'object') {
-      if (selected.guid && entry.guid && selected.guid === entry.guid) return true
-      return selected.elNum === entry.elNum
-        && (selected.modelVersionId || entry.modelVersionId)
-        && selected.modelVersionId === entry.modelVersionId
-    }
-    return selected === entry.elNum
-  })
-  const next = exists
-    ? current.filter((selected) => {
-      if (selected && typeof selected === 'object') {
-        if (selected.guid && entry.guid && selected.guid === entry.guid) return false
-        return !(selected.elNum === entry.elNum && selected.modelVersionId === entry.modelVersionId)
-      }
-      return selected !== entry.elNum
-    })
+  const next = isItemSelected(item, current)
+    ? current.filter(selected => !isItemSelected(item, [selected]))
     : [...current, entry]
   emit('select', next)
   scene.setSelection(next)
@@ -83,7 +68,7 @@ onMounted(() => {
 
 watch(() => props.items, (items) => {
   if (!scene) return
-  scene.setItems(Array.isArray(items) ? items : [])
+  scene.syncItems(items)
   applySelection(props.selection)
 })
 

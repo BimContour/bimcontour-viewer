@@ -1,11 +1,14 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { createLevelGuides, disposeLevelGuides } from './viewer-level-guides.js'
+import { measurementPosition } from './measurement-position.js'
 import {
   boundsMetrics,
   categoryColor,
   hasBounds,
   isItemSelected,
   itemBounds,
+  selectionKey,
   unionBounds,
 } from './geometry.js'
 
@@ -19,13 +22,24 @@ const SELECTION_COLOR = 0x118dff
  * stays thin and the scene can also be used from plain JavaScript.
  */
 export class BimContourScene {
-  constructor(container, { onPick, onReady } = {}) {
+  constructor(container, { onPick, onReady, onMeasure, onMeasurePosition } = {}) {
     this.container = container
     this.onPick = onPick || (() => {})
     this.onReady = onReady || (() => {})
+    this.onMeasure = onMeasure || (() => {})
+    this.onMeasurePosition = onMeasurePosition || (() => {})
+    this.measuring = false
+    this.measurePoints = []
+    this.measureMidpoint = new THREE.Vector3()
+    this.measureProjected = new THREE.Vector3()
+    this.lastMeasurePosition = null
+    this.levelElevations = []
+    this.levelGuides = null
     this.items = []
-    this.pickables = []
+    this.footprints = []
+    this.visibleKeys = null
     this.materials = new Map()
+    this.modelBounds = null
     this.bounds = null
     this.disposed = false
 
@@ -61,12 +75,23 @@ export class BimContourScene {
     this.root = new THREE.Group()
     this.root.name = 'bimcontour-model'
     this.scene.add(this.root)
+    this.footprintRoot = new THREE.Group()
+    this.scene.add(this.footprintRoot)
     this.selectionGroup = new THREE.Group()
     this.selectionGroup.name = 'bimcontour-selection'
     this.scene.add(this.selectionGroup)
+    const rulerGeometry = new THREE.BufferGeometry()
+    this.rulerLine = new THREE.Line(rulerGeometry, new THREE.LineBasicMaterial({ color: 0x006fbc, depthTest: false }))
+    this.rulerMarkers = new THREE.Points(rulerGeometry, new THREE.PointsMaterial({
+      color: 0x006fbc, size: 8, sizeAttenuation: false, depthTest: false,
+    }))
+    this.rulerLine.renderOrder = 1000
+    this.rulerMarkers.renderOrder = 1001
+    this.scene.add(this.rulerLine, this.rulerMarkers)
 
     this.pointerDown = null
     this.handlePointerDown = (event) => {
+      if (event.button !== 0) return
       this.pointerDown = { x: event.clientX, y: event.clientY }
     }
     this.handlePointerUp = (event) => {
@@ -82,14 +107,26 @@ export class BimContourScene {
     this.resizeObserver = new ResizeObserver(() => this.resize())
     this.resizeObserver.observe(container)
     this.resize()
-    this.renderer.setAnimationLoop(() => {
+    this.dirty = true
+    this.controls.addEventListener('change', () => { this.dirty = true })
+    this.draw = () => {
       if (this.disposed) return
       this.controls.update()
+      if (!this.dirty) return
+      this.dirty = false
       this.renderer.render(this.scene, this.camera)
-    })
+      this.updateMeasurePosition()
+    }
+    this.setActive(true)
+  }
+
+  setActive(active) {
+    if (active) this.resize()
+    this.renderer.setAnimationLoop(active ? this.draw : null)
   }
 
   resize() {
+    this.dirty = true
     if (this.disposed) return
     const width = Math.max(1, this.container.clientWidth || 1)
     const height = Math.max(1, this.container.clientHeight || 1)
@@ -98,29 +135,40 @@ export class BimContourScene {
     this.camera.updateProjectionMatrix()
   }
 
-  materialFor(color) {
-    let material = this.materials.get(color)
+  materialFor(color, footprint = false) {
+    const key = footprint ? `room:${color}` : color
+    let material = this.materials.get(key)
     if (!material) {
       material = new THREE.MeshStandardMaterial({
         color,
         roughness: 0.78,
         metalness: 0.04,
         side: THREE.DoubleSide,
+        ...(footprint ? { transparent: true, opacity: 0.28, depthWrite: false } : {}),
       })
-      this.materials.set(color, material)
+      this.materials.set(key, material)
     }
     return material
   }
 
-  clearItems() {
-    for (const child of [...this.root.children]) {
-      this.root.remove(child)
+  clearMeshes(group) {
+    for (const child of [...group.children]) {
+      group.remove(child)
       child.geometry?.dispose?.()
+      child.dispose?.()
     }
-    for (const material of this.materials.values()) material.dispose()
-    this.materials.clear()
-    this.pickables = []
-    this.items = []
+  }
+
+  addMesh(item, group) {
+    const geometry = new THREE.BufferGeometry()
+    geometry.setAttribute('position', new THREE.BufferAttribute(item.positions instanceof Float32Array ? item.positions : new Float32Array(item.positions), 3))
+    if ((Array.isArray(item.indices) || item.indices instanceof Uint32Array) && item.indices.length >= 3) geometry.setIndex(item.indices instanceof Uint32Array ? new THREE.BufferAttribute(item.indices, 1) : item.indices)
+    geometry.computeVertexNormals()
+    geometry.computeBoundingBox()
+    geometry.computeBoundingSphere()
+    const mesh = new THREE.Mesh(geometry, this.materialFor(categoryColor(item.category), item.roomFootprint))
+    mesh.userData.item = item
+    group.add(mesh)
   }
 
   /**
@@ -129,26 +177,37 @@ export class BimContourScene {
    */
   setItems(items) {
     if (this.disposed) return
-    this.clearItems()
-    this.items = Array.isArray(items) ? items : []
+    this.setMeasuring(this.measuring)
+    this.clearMeshes(this.root)
+    this.items = []
+    this.modelBounds = null
+    this.appendItems(Array.isArray(items) ? items : [], items?.[0]?.modelBounds)
+  }
+
+  // Vue publishes immutable snapshots. Keep GPU buffers for an unchanged prefix.
+  syncItems(items) {
+    if (!Array.isArray(items) || !this.items.length || items.length < this.items.length ||
+        !this.items.every((item, i) => item === items[i])) return this.setItems(items)
+    if (items.length > this.items.length) {
+      const next = items.slice(this.items.length)
+      this.appendItems(next, next[0].modelBounds)
+    }
+  }
+
+  appendItems(items, bounds) {
+    if (this.disposed) return
+    const first = !this.items.length
+    for (const item of items) this.items.push(item)
     const boxGroups = new Map()
 
-    for (const item of this.items) {
+    for (const item of items) {
       if (!item || typeof item !== 'object') continue
       const color = categoryColor(item.category)
-      const hasMesh = Array.isArray(item.positions) && item.positions.length >= 9
+      const hasMesh = (Array.isArray(item.positions) || item.positions instanceof Float32Array) && item.positions.length >= 9
       if (hasMesh) {
         try {
-          const geometry = new THREE.BufferGeometry()
-          geometry.setAttribute('position', new THREE.Float32BufferAttribute(item.positions, 3))
-          if (Array.isArray(item.indices) && item.indices.length >= 3) geometry.setIndex(item.indices)
-          geometry.computeVertexNormals()
-          geometry.computeBoundingBox()
-          geometry.computeBoundingSphere()
-          const mesh = new THREE.Mesh(geometry, this.materialFor(color))
-          mesh.userData.item = item
-          this.root.add(mesh)
-          this.pickables.push(mesh)
+          this.addMesh(item, this.root)
+          continue
         } catch {
           // A malformed mesh falls back to its bounds box below when they are present.
         }
@@ -174,31 +233,97 @@ export class BimContourScene {
       })
       mesh.instanceMatrix.needsUpdate = true
       mesh.frustumCulled = false
-      mesh.userData.instances = group
+      mesh.computeBoundingSphere()
+      mesh.userData.items = group
+      mesh.userData.matrices = mesh.instanceMatrix.array.slice()
       this.root.add(mesh)
-      this.pickables.push(mesh)
     }
 
-    this.bounds = unionBounds(this.items)
-    this.fit()
+    this.applyVisibility(this.root)
+    const incoming = bounds || unionBounds(items)
+    const previous = this.modelBounds
+    this.modelBounds = unionBounds([previous, incoming].filter(Boolean).map(bounds => ({ bounds })))
+    this.updateBounds()
+    if (first || JSON.stringify(previous) !== JSON.stringify(this.modelBounds)) {
+      this.setLevels(this.levelElevations)
+      this.fit()
+    }
     let triangles = 0
     for (const item of this.items) triangles += Number(item.triangles) || 0
     this.onReady({ elements: this.items.length, triangles })
   }
 
+  setFootprints(items) {
+    if (this.disposed) return
+    this.clearMeshes(this.footprintRoot)
+    this.footprints = items
+    for (const item of items) this.addMesh(item, this.footprintRoot)
+    this.applyVisibility(this.footprintRoot)
+    const hadBounds = this.bounds
+    this.updateBounds()
+    if (!hadBounds && this.bounds) this.fit()
+  }
+
+  updateBounds() {
+    this.bounds = unionBounds(this.modelBounds
+      ? [{ bounds: this.modelBounds }, ...this.footprints]
+      : this.footprints)
+  }
+
+  isVisible(item) {
+    return !this.visibleKeys || this.visibleKeys.has(selectionKey(item))
+  }
+
+  setVisibleKeys(keys) {
+    this.visibleKeys = keys
+    this.applyVisibility(this.root)
+    this.applyVisibility(this.footprintRoot)
+  }
+
+  applyVisibility(group) {
+    this.dirty = true
+    for (const mesh of group.children) {
+      if (!mesh.isInstancedMesh) {
+        mesh.visible = this.isVisible(mesh.userData.item)
+        continue
+      }
+      const { items, matrices } = mesh.userData
+      if (!this.visibleKeys) {
+        mesh.instanceMatrix.array.set(matrices)
+        mesh.userData.instances = items
+      } else {
+        const instances = []
+        items.forEach((item, index) => {
+          if (!this.isVisible(item)) return
+          mesh.instanceMatrix.array.set(matrices.subarray(index * 16, (index + 1) * 16), instances.length * 16)
+          instances.push(item)
+        })
+        mesh.userData.instances = instances
+      }
+      mesh.count = mesh.userData.instances.length
+      mesh.visible = mesh.count > 0
+      mesh.instanceMatrix.needsUpdate = true
+    }
+  }
+
+  visibleItems() {
+    return [...this.items, ...this.footprints].filter((item) => this.isVisible(item))
+  }
+
   boundsOfSelection(selection) {
-    return unionBounds(this.items.filter((item) => isItemSelected(item, selection)))
+    return unionBounds(this.visibleItems().filter((item) => isItemSelected(item, selection)))
   }
 
   /** Draws accent-colored box helpers around selected elements. */
   setSelection(selection) {
+    this.dirty = true
     if (this.disposed) return
     for (const child of [...this.selectionGroup.children]) {
       this.selectionGroup.remove(child)
       child.geometry?.dispose?.()
       child.material?.dispose?.()
     }
-    for (const item of this.items) {
+    for (const item of this.visibleItems()) {
       if (!isItemSelected(item, selection)) continue
       const bounds = itemBounds(item)
       const box = new THREE.Box3(
@@ -216,7 +341,7 @@ export class BimContourScene {
   }
 
   /** Fits the camera to the whole model or to a given bounds box. */
-  fit(bounds = this.bounds) {
+  fit(bounds = this.visibleKeys ? unionBounds(this.visibleItems()) : this.bounds) {
     if (this.disposed) return
     if (!bounds) {
       this.camera.position.set(12, -12, 10)
@@ -247,9 +372,48 @@ export class BimContourScene {
     if (bounds) this.fit(bounds)
   }
 
+  setMeasuring(active) {
+    this.measuring = active
+    this.measurePoints = []
+    this.drawMeasurement()
+  }
+
+  setLevels(elevations) {
+    this.dirty = true
+    this.levelElevations = elevations
+    disposeLevelGuides(this.levelGuides)
+    this.levelGuides = createLevelGuides(this.bounds, elevations)
+    if (this.levelGuides) this.scene.add(this.levelGuides)
+  }
+
+  drawMeasurement() {
+    this.dirty = true
+    const geometry = new THREE.BufferGeometry().setFromPoints(this.measurePoints)
+    this.rulerLine.geometry.dispose()
+    this.rulerLine.geometry = geometry
+    this.rulerMarkers.geometry = geometry
+    this.rulerLine.visible = this.measurePoints.length === 2
+    this.rulerMarkers.visible = this.measurePoints.length > 0
+    const [a, b] = this.measurePoints
+    if (b) this.measureMidpoint.copy(a).lerp(b, 0.5)
+    this.onMeasure(this.measurePoints.length, b ? a.distanceTo(b) : null)
+    this.updateMeasurePosition()
+  }
+
+  updateMeasurePosition() {
+    const position = this.measurePoints.length === 2 ? measurementPosition(
+      this.measureProjected.copy(this.measureMidpoint).project(this.camera),
+      this.renderer.domElement.clientWidth, this.renderer.domElement.clientHeight,
+    ) : null
+    if (position?.x === this.lastMeasurePosition?.x && position?.y === this.lastMeasurePosition?.y) return
+    this.lastMeasurePosition = position
+    this.onMeasurePosition(position)
+  }
+
   pick(event, additive) {
-    if (!this.pickables.length) {
-      if (!additive) this.onPick(null, false)
+    const pickables = [...this.root.children, ...this.footprintRoot.children].filter((mesh) => mesh.visible)
+    if (!pickables.length) {
+      if (!additive && !this.measuring) this.onPick(null, false)
       return
     }
     const rect = this.renderer.domElement.getBoundingClientRect()
@@ -260,7 +424,13 @@ export class BimContourScene {
     )
     this.raycaster ||= new THREE.Raycaster()
     this.raycaster.setFromCamera(pointer, this.camera)
-    const hit = this.raycaster.intersectObjects(this.pickables, false)[0]
+    const hit = this.raycaster.intersectObjects(pickables, false)[0]
+    if (this.measuring) {
+      if (!hit) return
+      this.measurePoints = this.measurePoints.length === 1 ? [this.measurePoints[0], hit.point] : [hit.point]
+      this.drawMeasurement()
+      return
+    }
     let item = null
     if (hit?.object) {
       if (Array.isArray(hit.object.userData.instances)) item = hit.object.userData.instances[hit.instanceId] || null
@@ -276,8 +446,16 @@ export class BimContourScene {
     this.resizeObserver.disconnect()
     this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown)
     this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp)
-    this.clearItems()
+    this.clearMeshes(this.root)
+    this.clearMeshes(this.footprintRoot)
+    for (const material of this.materials.values()) material.dispose()
+    this.materials.clear()
+    for (const helper of this.selectionGroup.children) helper.dispose()
     this.selectionGroup.clear()
+    this.rulerLine.geometry.dispose()
+    this.rulerLine.material.dispose()
+    this.rulerMarkers.material.dispose()
+    disposeLevelGuides(this.levelGuides)
     this.controls.dispose()
     this.renderer.dispose()
     this.renderer.domElement.remove()

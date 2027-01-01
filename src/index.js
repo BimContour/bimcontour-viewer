@@ -11,3 +11,4 @@ export {
   isItemSelected,
 } from './core/geometry.js'
 export { loadVersionGeometry } from './core/storage.js'
+export { GeometryCache } from './core/blocks.js'

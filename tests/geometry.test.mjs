@@ -72,6 +72,7 @@ test('storage loader walks all pages, tags modelVersionId and reports progress',
   const result = await loadVersionGeometry({
     baseUrl: 'http://storage.local/',
     versionId: 'bcv-1',
+    binary: false,
     pageSize: 2,
     fetchImpl,
     onProgress: (entry) => progress.push(entry),

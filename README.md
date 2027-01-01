@@ -115,3 +115,19 @@ BI ships a synchronized copy under `web/src/components/bimcontour-viewer/`. It p
 [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security Policy](SECURITY.md)
 
 The viewer and Three.js use the [MIT license](LICENSE).
+
+## Geometry streaming
+
+Storage v2 returns a gzip directory followed by independent binary blocks. The loader
+requests blocks matching `selection` first. Use `signal` to cancel when changing the
+version and `onChunk(batch, { bounds, loaded, total })` to display an initial frame.
+Append to an immutable array held in a Vue shallowRef, or call
+`scene.appendItems(batch, bounds)`. Supply `onReset` to clear the partial scene if a
+corrupt block requires v1 fallback. A missing manifest automatically selects v1.
+Set `binary: false` for JSON only. The complete result is still available as `items`.
+Binary positions and indices are Float32Array and Uint32Array respectively.
+Selection priority changes delivery order. Use version and GUID for identity.
+
+The shared LRU holds up to 48 MiB of compressed blocks. Pass `cache: null` to disable
+it or supply `new GeometryCache(bytes)`. The currently displayed model, decoded
+attributes and GPU resources are outside that budget.
